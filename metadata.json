@@ -1,0 +1,21 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Id": "fullscreen-to-new-desktop",
+        "Name": "Fullscreen to New Desktop",
+        "Description": "Moves fullscreen and maximized windows to temporary virtual desktops and reconciles them with tiled workflows.",
+        "Icon": "virtual-desktops",
+        "Version": "2.0.0",
+        "License": "MIT",
+        "Authors": [
+            { "Name": "George Dumitrescu" }
+        ],
+        "Website": "https://github.com/geodro/kde-fullscreen-spaces",
+        "Category": "Virtual Desktops",
+        "EnabledByDefault": true
+    },
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js",
+    "X-KDE-ConfigModule": "kwin/effects/configs/kcm_kwin4_genericscripted",
+    "X-KDE-PluginKeyword": "fullscreen-to-new-desktop"
+}
