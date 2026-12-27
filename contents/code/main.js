@@ -1,8 +1,6 @@
 // Fullscreen to New Desktop — KWin 6 (Plasma 6)
 //
-// This script owns only desktops whose names start with SPACE_PREFIX or
-// TILE_PREFIX. User desktops are never removed. KWin signals merely schedule one
-// reconciliation pass; all decisions are made from a fresh workspace snapshot.
+// Track prior occupancy by desktop ID and recover reserved labels on reload.
 
 function cfg(key, fallback) {
     if (typeof readConfig !== "function") return fallback;
@@ -53,7 +51,7 @@ function isExcluded(window) {
 }
 
 function isEligible(window) {
-    if (!window || !window.normalWindow || window.onAllDesktops || isExcluded(window)) return false;
+    if (!window || window.deleted || !window.normalWindow || window.onAllDesktops || isExcluded(window)) return false;
     if (window.desktopWindow || window.dock || window.splash || window.utility) return false;
     if (window.onScreenDisplay || window.notification || window.criticalNotification) return false;
     if (window.tooltip || window.popupWindow) return false;
@@ -89,11 +87,11 @@ function isOnDesktop(window, id) {
 }
 
 function windowsOnDesktop(id) {
-    return workspace.stackingOrder.filter(function (window) { return isOnDesktop(window, id); });
+    return workspace.stackingOrder.filter(function (window) { return window && !window.deleted && isOnDesktop(window, id); });
 }
 
 function windowById(id) {
-    return workspace.stackingOrder.find(function (window) { return windowId(window) === id; }) || null;
+    return workspace.stackingOrder.find(function (window) { return window && !window.deleted && windowId(window) === id; }) || null;
 }
 
 function screenGeometry(window) {
@@ -158,16 +156,19 @@ function homeIdsFor(window) {
 function createDesktopAfter(baseId, name) {
     const baseIndex = desktopIndex(baseId);
     const position = baseIndex >= 0 ? baseIndex + 1 : workspace.desktops.length;
-    const oldLength = workspace.desktops.length;
+    const previous = workspace.desktops.map(function (desktop) { return desktop.id; });
     workspace.createDesktop(position, name);
-    if (workspace.desktops.length <= oldLength) return null;
-    return workspace.desktops[position] || workspace.desktops[workspace.desktops.length - 1];
+    const created = workspace.desktops.find(function (desktop) {
+        return previous.indexOf(desktop.id) === -1 && desktop.name === name;
+    });
+    return created || null;
 }
 
 function setWindowDesktop(window, desktop) {
     if (!window || !desktop) return;
     if (window.desktops.length === 1 && window.desktops[0].id === desktop.id) return;
     window.desktops = [desktop];
+    observeOccupancy(window);
 }
 
 function clearActiveState(window) {
@@ -179,6 +180,22 @@ function clearActiveState(window) {
 function switchTo(desktop) {
     if (desktop && (!workspace.currentDesktop || workspace.currentDesktop.id !== desktop.id)) {
         workspace.currentDesktop = desktop;
+    }
+}
+
+const occupiedOnce = new Set();
+
+function observeOccupancy(window) {
+    if (!window || window.deleted || window.onAllDesktops || window.desktopWindow || window.dock) return;
+    if (!window.normalWindow && !window.dialog && !window.utility) return;
+    window.desktops.forEach(function (desktop) { occupiedOnce.add(desktop.id); });
+}
+
+const originalNames = new Map();
+
+function rememberUserDesktop(desktop) {
+    if (!originalNames.has(desktop.id)) {
+        originalNames.set(desktop.id, desktop.name);
     }
 }
 
@@ -213,7 +230,7 @@ function isCompanion(window, owner) {
 }
 
 function attach(window) {
-    if (!window) return;
+    if (!window || window.deleted) return;
     const id = windowId(window);
     if (attached[id]) return;
     attached[id] = true;
@@ -225,17 +242,23 @@ function attach(window) {
         if (!applying) activationRequests[id] = true;
         scheduleReconcile("maximize");
     });
-    window.desktopsChanged.connect(function () { scheduleReconcile("desktops"); });
+    window.desktopsChanged.connect(function () {
+        observeOccupancy(window);
+        scheduleReconcile("desktops");
+    });
     window.windowClassChanged.connect(function () { scheduleReconcile("class"); });
     window.captionChanged.connect(function () { scheduleReconcile("caption"); });
     window.frameGeometryChanged.connect(function () { scheduleReconcile("geometry"); });
     window.outputChanged.connect(function () { scheduleReconcile("output"); });
 }
 
-function ensureRecoveryBase() {
+function recoverCrowdedSpaces() {
     if (workspace.desktops.length === 0) return;
     if (workspace.desktops.some(function (desktop) { return !isSpace(desktop); })) return;
 
+    // Avoid manufacturing a replacement for an empty or in-place desktop.
+    if (!workspace.stackingOrder.some(isEligible)) return;
+    if (workspace.desktops.some(function (desktop) { return originalNames.has(desktop.id); })) return;
     const crowded = workspace.desktops.find(function (desktop) {
         return windowsOnDesktop(desktop.id).filter(isEligible).length > 1;
     });
@@ -249,9 +272,17 @@ function ensureRecoveryBase() {
         log("recovered crowded orphan Space as tiled desktop");
         return;
     }
+}
 
-    workspace.createDesktop(0, "Desktop 1");
-    log("created a missing base desktop");
+// Only a move we performed establishes an actual return reservation.
+function adoptOwner(window, desktop) {
+    const home = nearestNonSpace(desktop.id);
+    owners[windowId(window)] = {
+        spaceId: desktop.id,
+        homeIds: home ? [home.id] : [],
+        inferred: true,
+        inPlace: !home
+    };
 }
 
 function adoptPersistentSpaces() {
@@ -261,8 +292,7 @@ function adoptPersistentSpaces() {
             return isEligible(window) && isActive(window);
         });
         if (candidates.length === 1) {
-            const home = nearestNonSpace(desktop.id);
-            if (home) owners[windowId(candidates[0])] = { spaceId: desktop.id, homeIds: [home.id], inPlace: false };
+            adoptOwner(candidates[0], desktop);
         }
     });
 }
@@ -324,19 +354,15 @@ function reconcileDedicatedSpaces() {
     const spaces = workspace.desktops.filter(isSpace).slice();
     spaces.forEach(function (desktop) {
         if (!desktopById(desktop.id)) return;
-        let ownerEntry = ownerForSpace(desktop.id);
+        const ownerEntry = ownerForSpace(desktop.id);
         let ownerWindow = ownerEntry ? windowById(ownerEntry.id) : null;
         const occupants = windowsOnDesktop(desktop.id).filter(isEligible);
 
         if (!ownerWindow) {
             const active = occupants.filter(isActive);
             if (active.length === 1) {
-                const home = nearestNonSpace(desktop.id);
-                if (home) {
-                    owners[windowId(active[0])] = { spaceId: desktop.id, homeIds: [home.id], inPlace: false };
-                    ownerEntry = ownerForSpace(desktop.id);
-                    ownerWindow = active[0];
-                }
+                adoptOwner(active[0], desktop);
+                ownerWindow = active[0];
             } else if (active.length > 1 || occupants.length > 1) {
                 convertDedicatedToTile(desktop, occupants);
                 return;
@@ -382,7 +408,9 @@ function reconcileOwners() {
             if (space.name !== name) space.name = name;
             return;
         }
-        if (state.inPlace) {
+        // Never send a restored window to an unrelated desktop if its
+        // guessed destination disappeared while it was maximized.
+        if (state.inPlace || (state.inferred && !validDesktopIds(state.homeIds).length)) {
             delete owners[id];
             space.name = TILE_PREFIX + (appClass(owner) || "Tiled");
             return;
@@ -406,6 +434,7 @@ function reconcileOwners() {
 
 function claimDedicatedInPlace(window, desktop) {
     const id = windowId(window);
+    rememberUserDesktop(desktop);
     desktop.name = SPACE_PREFIX + (window.caption || appClass(window) || "Window");
     owners[id] = { spaceId: desktop.id, homeIds: [], inPlace: true };
     delete activationRequests[id];
@@ -454,6 +483,7 @@ function claimOccupiedUserDesktops() {
             return;
         }
         const label = occupants.length === 1 ? appClass(occupants[0]) : "Tiled";
+        rememberUserDesktop(desktop);
         desktop.name = TILE_PREFIX + (label || "Tiled");
         log("claimed occupied user desktop as tiled");
     });
@@ -462,20 +492,21 @@ function claimOccupiedUserDesktops() {
 function referencedHomeIds() {
     const referenced = {};
     for (const id in owners) {
+        // An adjacent desktop guessed after reload is not a reservation.
+        if (owners[id].inferred) continue;
         owners[id].homeIds.forEach(function (homeId) { referenced[homeId] = true; });
     }
     return referenced;
 }
 
 function removeDesktopSafely(desktop, destination) {
-    if (!desktop) return false;
-    if (workspace.desktops.length <= 1) {
-        desktop.name = "Desktop 1";
-        return false;
-    }
+    if (!desktop || !occupiedOnce.has(desktop.id) || !destination) return false;
+    const id = desktop.id;
     if (workspace.currentDesktop && workspace.currentDesktop.id === desktop.id) switchTo(destination);
+    // Switching desktops can itself change membership.
+    if (!desktopById(id) || workspace.desktops.length <= 1 || windowsOnDesktop(id).length) return false;
     workspace.removeDesktop(desktop);
-    return true;
+    return !desktopById(id);
 }
 
 function cleanupManagedDesktops() {
@@ -484,25 +515,46 @@ function cleanupManagedDesktops() {
         if (!desktopById(desktop.id)) return;
         const occupants = windowsOnDesktop(desktop.id);
 
-        if (isSpace(desktop) && !ownerForSpace(desktop.id)) {
+        if (referenced[desktop.id] || ownerForSpace(desktop.id)) return;
+        if (occupants.length) {
             const eligible = occupants.filter(isEligible);
-            if (eligible.length > 0) {
-                convertDedicatedToTile(desktop, eligible);
-                return;
-            }
-            const destination = nearestNonSpace(desktop.id) || fallbackDesktop(desktop.id);
-            if (removeDesktopSafely(desktop, destination)) log("removed orphaned dedicated Space");
+            if (isSpace(desktop) && eligible.length) convertDedicatedToTile(desktop, eligible);
             return;
         }
 
-        if (isTileDesktop(desktop) && occupants.length === 0 && !referenced[desktop.id]) {
-            const destination = fallbackDesktop(desktop.id);
-            if (removeDesktopSafely(desktop, destination)) log("removed empty tiled desktop");
+        if (!occupiedOnce.has(desktop.id)) return;
+        if (workspace.desktops.length === 1) {
+            // Consume this transition so adding another desktop later is safe.
+            occupiedOnce.delete(desktop.id);
+            if (originalNames.has(desktop.id) && (isSpace(desktop) || isTileDesktop(desktop))) {
+                desktop.name = originalNames.get(desktop.id);
+            }
+            originalNames.delete(desktop.id);
+            return;
         }
+        const destination = nearestNonSpace(desktop.id) || fallbackDesktop(desktop.id);
+        if (removeDesktopSafely(desktop, destination)) log("removed previously occupied desktop");
     });
 }
 
+// windowRemoved, desktopsChanged and geometry updates can precede the
+// corresponding workspace snapshot. Retry even if no further signal arrives.
+const settleTimer = new QTimer();
+settleTimer.singleShot = true;
+settleTimer.interval = 400;
+let retries = 0;
+settleTimer.timeout.connect(function () {
+    retries--;
+    scheduleReconcile("settling");
+});
+
 function updateTracking() {
+    originalNames.forEach(function (name, id) {
+        if (!desktopById(id)) originalNames.delete(id);
+    });
+    occupiedOnce.forEach(function (id) {
+        if (!desktopById(id)) occupiedOnce.delete(id);
+    });
     workspace.stackingOrder.forEach(attach);
     Object.keys(newWindows).forEach(function (id) {
         newWindows[id].remaining--;
@@ -519,20 +571,22 @@ function reconcile() {
     applying = true;
     dirty = false;
     try {
-        ensureRecoveryBase();
+        workspace.stackingOrder.forEach(observeOccupancy);
+        recoverCrowdedSpaces();
         adoptPersistentSpaces();
         reconcileDedicatedSpaces();
         reconcileOwners();
         reconcileActiveWindows();
         claimOccupiedUserDesktops();
         cleanupManagedDesktops();
-        ensureRecoveryBase();
+        recoverCrowdedSpaces();
         updateTracking();
     } catch (error) {
         print("[fs2desktop] reconcile failed: " + error);
     }
     applying = false;
     if (dirty) scheduleReconcile("follow-up");
+    if (retries > 0 && !settleTimer.active) settleTimer.start();
 }
 
 const reconcileTimer = new QTimer();
@@ -560,12 +614,20 @@ reconcileTimer.timeout.connect(function () {
 function scheduleReconcile(reason) {
     dirty = true;
     log("scheduled: " + reason);
-    if (applying) return;
+    if (reason !== "settling" && reason !== "follow-up") retries = 3;
+    if (applying || reconcileTimer.active) return;
     reconcileTimer.start();
 }
 
+// The script writes these reserved labels only for used desktops. Recover
+// that history once, before adopting existing maximized windows.
+workspace.desktops.forEach(function (desktop) {
+    if (isTileDesktop(desktop) || isSpace(desktop)) occupiedOnce.add(desktop.id);
+});
+workspace.stackingOrder.forEach(observeOccupancy);
 workspace.stackingOrder.forEach(attach);
 workspace.windowAdded.connect(function (window) {
+    observeOccupancy(window);
     const born = desktopIds(window);
     if (born.length === 0 && workspace.currentDesktop) born.push(workspace.currentDesktop.id);
     newWindows[windowId(window)] = { remaining: 2, desktops: born };
